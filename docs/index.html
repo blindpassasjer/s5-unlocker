@@ -26,7 +26,7 @@ SOFTWARE.
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>S5 Unlocker v2.6.1</title>
+<title>S5 Unlocker v2.6.2</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'%3E%3Crect width='108' height='108' rx='0' fill='%23151515'/%3E%3Crect x='24' y='34' width='60' height='40' rx='0' fill='none' stroke='%23C1C1C1' stroke-width='4'/%3E%3Ccircle cx='54' cy='54' r='6.5' fill='%23B8212F'/%3E%3C/svg%3E">
 <style>
   /* Baxter Design Language — S5 Unlocker v2.6 */
@@ -472,7 +472,7 @@ SOFTWARE.
         <rect x="1" y="1" width="26" height="18" fill="none" stroke="#C1C1C1" stroke-width="1.5"/>
         <circle cx="14" cy="10" r="2.6" fill="#B8212F"/>
       </svg>
-      <h1 class="brand">S5 Unlocker <span class="brand-ver">v2.6.1</span></h1>
+      <h1 class="brand">S5 Unlocker <span class="brand-ver">v2.6.2</span></h1>
     </div>
     <div id="statusWrap" class="status">
       <span id="statusDot" class="dot"></span>
@@ -1132,6 +1132,7 @@ SOFTWARE.
   const KNOWN_LEGACY_PB2_SHA256 = new Set();
   const STOCK_HOOK_SHA256 = '5063cc1595c737725b3748669af77d350189a201042fb400115da9b67d95d21b';
   const BLOCK_BYTES = 1024, BLOCK_FRAME = 1030;
+  const USB_TIMEOUT_MS = 4000, BULK_IN_PKT = 512;
   const LOADER_ADDR = 0x870DD000, STATUS_ADDR = 0x870DD180;
   const HOOK_ADDR = 0x866930EA, REC_FLAGS_ADDR = 0x08AF70D8;
   const HOOK_STOCK = [0xF021, 0xFBF6], HOOK_PATCH = [0xF249, 0xDF89];
@@ -2390,36 +2391,103 @@ SOFTWARE.
   }
 
   function frameSum(a, len = a.length) { let s = 0; for (let i = 1; i + 2 < len; i++) s = (s + a[i]) & 0xFF; return s; }
-  async function prepare(index) { const r = await dev.controlTransferOut({ requestType:'vendor', recipient:'device', request:0, value:0, index }); if (r.status !== 'ok') throw makeErr('USB prepare failed', 'Could not talk to your camera over USB-C. Try unplugging and reconnecting.'); }
+  async function closeUsbQuietly(target = dev) {
+    const d = target;
+    if (d && d === dev) { dev = null; epOut = 0; epIn = 0; }
+    try { if (d && d.opened && typeof d.close === 'function') await d.close(); } catch (_) {}
+  }
+  async function clearHaltQuietly(direction, ep) {
+    try { if (dev && dev.opened && typeof dev.clearHalt === 'function') await dev.clearHalt(direction, ep); } catch (_) {}
+  }
+  async function usbCall(fn, label) {
+    if (!dev || !dev.opened) throw makeErr('USB device closed before ' + label, 'Lost connection to your camera over USB-C.');
+    const curDev = dev;
+    const p = Promise.resolve().then(fn);
+    p.catch(() => {});
+    if (typeof setTimeout !== 'function') return await p;
+    let tid = null;
+    try {
+      return await Promise.race([
+        p,
+        new Promise((_, reject) => {
+          tid = setTimeout(() => {
+            const err = makeErr(
+              `USB timeout (${USB_TIMEOUT_MS}ms) in ${label}`,
+              'Your camera stopped responding over USB-C. Unplug USB-C, take the battery out for 5 seconds, and plug directly into a USB-C port on your computer.'
+            );
+            err.isUsbTimeout = true;
+            reject(err);
+          }, USB_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (e) {
+      if (e && e.isUsbTimeout) await closeUsbQuietly(curDev);
+      throw e;
+    } finally {
+      if (tid !== null && typeof clearTimeout === 'function') clearTimeout(tid);
+    }
+  }
+  async function prepare(index, ctx = '') {
+    const lbl = (ctx ? ctx + ':' : '') + 'prepare(' + index + ')';
+    const r = await usbCall(() => dev.controlTransferOut({ requestType:'vendor', recipient:'device', request:0, value:0, index }), lbl);
+    if (r.status !== 'ok') throw makeErr('USB prepare failed (' + r.status + ')', 'Could not talk to your camera over USB-C. Try unplugging and reconnecting.');
+  }
   async function readHalf(addr) {
+    const uaddr = addr >>> 0, tag = 'readHalf(' + hex8(uaddr) + ')';
     const tx = new Uint8Array(16); tx[0]=8; tx[2]=0xFF; tx[3]=0x9B;
-    tx[4]=addr&255; tx[5]=(addr>>>8)&255; tx[6]=(addr>>>16)&255; tx[7]=(addr>>>24)&255; tx[14]=frameSum(tx);
-    await prepare(0); const wr = await dev.transferOut(epOut, tx); if (wr.status !== 'ok') throw makeErr('USB write failed', 'Lost connection to your camera over USB-C.');
-    await prepare(1); const t = await dev.transferIn(epIn, 64); if (t.status !== 'ok' || t.data.byteLength !== 1 || t.data.getUint8(0) !== 8) throw makeErr('Bad read response', 'Could not read from your camera over USB-C.');
-    await prepare(1); const r = await dev.transferIn(epIn, 64); if (r.status !== 'ok' || r.data.byteLength !== 16) throw makeErr('Bad read length', 'Could not read from your camera over USB-C.');
+    tx[4]=uaddr&255; tx[5]=(uaddr>>>8)&255; tx[6]=(uaddr>>>16)&255; tx[7]=(uaddr>>>24)&255; tx[14]=frameSum(tx);
+    await prepare(0, tag);
+    const wr = await usbCall(() => dev.transferOut(epOut, tx), tag + ':out');
+    if (wr.status !== 'ok') { if (wr.status === 'stall') await clearHaltQuietly('out', epOut); throw makeErr('USB write failed (' + wr.status + ')', 'Lost connection to your camera over USB-C.'); }
+    await prepare(1, tag + ':t');
+    const t = await usbCall(() => dev.transferIn(epIn, BULK_IN_PKT), tag + ':in_type');
+    if (t.status !== 'ok') { if (t.status === 'stall') await clearHaltQuietly('in', epIn); throw makeErr('Bad read response (' + t.status + ')', 'Could not read from your camera over USB-C.'); }
+    if (t.data.byteLength !== 1 || t.data.getUint8(0) !== 8) throw makeErr('Bad read response', 'Could not read from your camera over USB-C.');
+    await prepare(1, tag + ':b');
+    const r = await usbCall(() => dev.transferIn(epIn, BULK_IN_PKT), tag + ':in_body');
+    if (r.status !== 'ok') { if (r.status === 'stall') await clearHaltQuietly('in', epIn); throw makeErr('Bad read length (' + r.status + ')', 'Could not read from your camera over USB-C.'); }
+    if (r.data.byteLength !== 16) throw makeErr('Bad read length', 'Could not read from your camera over USB-C.');
     const rx = new Uint8Array(r.data.buffer, r.data.byteOffset, 16);
     if (rx[3] !== 0x36 || rx[14] !== frameSum(rx) || rx[15] !== 0) throw makeErr('Bad read checksum', 'Camera sent an unreadable reply over USB-C.');
     return rx[4] | (rx[5] << 8);
   }
   async function writeHalf(addr, val) {
+    const uaddr = addr >>> 0, tag = 'writeHalf(' + hex8(uaddr) + ')';
     const tx = new Uint8Array(16); tx[0]=8; tx[2]=0xFF; tx[3]=0x9C;
-    tx[4]=addr&255; tx[5]=(addr>>>8)&255; tx[6]=(addr>>>16)&255; tx[7]=(addr>>>24)&255;
+    tx[4]=uaddr&255; tx[5]=(uaddr>>>8)&255; tx[6]=(uaddr>>>16)&255; tx[7]=(uaddr>>>24)&255;
     tx[8]=val&255; tx[9]=(val>>>8)&255; tx[14]=frameSum(tx);
-    await prepare(0); const wr = await dev.transferOut(epOut, tx); if (wr.status !== 'ok') throw makeErr('USB write failed', 'Lost connection to your camera over USB-C.');
-    await prepare(1); const t = await dev.transferIn(epIn, 64); if (t.status !== 'ok' || t.data.byteLength !== 1) throw makeErr('Bad ack response', 'Camera did not confirm the change.');
-    await prepare(1); const r = await dev.transferIn(epIn, 64); if (r.status !== 'ok' || r.data.byteLength < 6) throw makeErr('Short ack response', 'Camera did not confirm the change.');
+    await prepare(0, tag);
+    const wr = await usbCall(() => dev.transferOut(epOut, tx), tag + ':out');
+    if (wr.status !== 'ok') { if (wr.status === 'stall') await clearHaltQuietly('out', epOut); throw makeErr('USB write failed (' + wr.status + ')', 'Lost connection to your camera over USB-C.'); }
+    await prepare(1, tag + ':t');
+    const t = await usbCall(() => dev.transferIn(epIn, BULK_IN_PKT), tag + ':in_type');
+    if (t.status !== 'ok') { if (t.status === 'stall') await clearHaltQuietly('in', epIn); throw makeErr('Bad ack response (' + t.status + ')', 'Camera did not confirm the change.'); }
+    if (t.data.byteLength !== 1) throw makeErr('Bad ack response', 'Camera did not confirm the change.');
+    await prepare(1, tag + ':b');
+    const r = await usbCall(() => dev.transferIn(epIn, BULK_IN_PKT), tag + ':in_body');
+    if (r.status !== 'ok') { if (r.status === 'stall') await clearHaltQuietly('in', epIn); throw makeErr('Short ack response (' + r.status + ')', 'Camera did not confirm the change.'); }
+    if (r.data.byteLength < 6) throw makeErr('Short ack response', 'Camera did not confirm the change.');
     const rx = new Uint8Array(r.data.buffer, r.data.byteOffset, r.data.byteLength);
     if (rx[0] !== 8 || rx[2] !== 0xFF || rx[rx.length-2] !== frameSum(rx) || rx[rx.length-1] !== 0 || (rx[3]!==0 && rx[3]!==1)) throw makeErr('Camera rejected write', 'Your camera did not accept the change. Try again.');
   }
   async function readU32(a) { const lo = await readHalf(a), hi = await readHalf(a + 2); return (lo | (hi << 16)) >>> 0; }
   async function writeU32(a, v) { await writeHalf(a, v & 0xFFFF); await writeHalf(a + 2, (v >>> 16) & 0xFFFF); }
   async function readBlock(addr) {
+    const uaddr = addr >>> 0, tag = 'readBlock(' + hex8(uaddr) + ')';
     const tx = new Uint8Array(BLOCK_FRAME); tx[0]=1; tx[2]=0xFF; tx[3]=0x5C;
-    const dv = new DataView(tx.buffer); dv.setUint32(4, addr>>>0, true); dv.setUint32(8, (addr+BLOCK_BYTES)>>>0, true);
+    const dv = new DataView(tx.buffer); dv.setUint32(4, uaddr, true); dv.setUint32(8, (uaddr+BLOCK_BYTES)>>>0, true);
     tx[BLOCK_FRAME-2] = frameSum(tx, BLOCK_FRAME);
-    await prepare(0); const wr = await dev.transferOut(epOut, tx); if (wr.status !== 'ok') throw makeErr('Block write failed', 'Lost connection to your camera over USB-C.');
-    await prepare(1); const t = await dev.transferIn(epIn, 64); if (t.status !== 'ok' || t.data.byteLength !== 1 || t.data.getUint8(0) !== 1) throw makeErr('Bad block response', 'Could not read camera memory over USB-C.');
-    await prepare(1); const r = await dev.transferIn(epIn, BLOCK_FRAME); if (r.status !== 'ok' || r.data.byteLength !== BLOCK_FRAME) throw makeErr('Bad block length', 'Could not read camera memory over USB-C.');
+    await prepare(0, tag);
+    const wr = await usbCall(() => dev.transferOut(epOut, tx), tag + ':out');
+    if (wr.status !== 'ok') { if (wr.status === 'stall') await clearHaltQuietly('out', epOut); throw makeErr('Block write failed (' + wr.status + ')', 'Lost connection to your camera over USB-C.'); }
+    await prepare(1, tag + ':t');
+    const t = await usbCall(() => dev.transferIn(epIn, BULK_IN_PKT), tag + ':in_type');
+    if (t.status !== 'ok') { if (t.status === 'stall') await clearHaltQuietly('in', epIn); throw makeErr('Bad block response (' + t.status + ')', 'Could not read camera memory over USB-C.'); }
+    if (t.data.byteLength !== 1 || t.data.getUint8(0) !== 1) throw makeErr('Bad block response', 'Could not read camera memory over USB-C.');
+    await prepare(1, tag + ':b');
+    const r = await usbCall(() => dev.transferIn(epIn, BLOCK_FRAME), tag + ':in_body');
+    if (r.status !== 'ok') { if (r.status === 'stall') await clearHaltQuietly('in', epIn); throw makeErr('Bad block length (' + r.status + ')', 'Could not read camera memory over USB-C.'); }
+    if (r.data.byteLength !== BLOCK_FRAME) throw makeErr('Bad block length', 'Could not read camera memory over USB-C.');
     const rx = new Uint8Array(r.data.buffer, r.data.byteOffset, BLOCK_FRAME);
     if (rx[0]!==1 || rx[1]!==0 || rx[2]!==0xFF || rx[3]!==0x05 || rx[BLOCK_FRAME-2]!==frameSum(rx,BLOCK_FRAME) || rx[BLOCK_FRAME-1]!==0) throw makeErr('Bad block checksum', 'Camera sent an unreadable reply over USB-C.');
     return rx.slice(4, 4 + BLOCK_BYTES);
@@ -2428,6 +2496,34 @@ SOFTWARE.
     const out = new Uint8Array(total), n = total / BLOCK_BYTES;
     for (let i = 0; i < n; i++) { out.set(await readBlock((base + i * BLOCK_BYTES) >>> 0), i * BLOCK_BYTES); if (onProg) onProg((i + 1) / n); }
     return out;
+  }
+  async function stageBufferVerified(baseAddr, data, onProg, errPrefix = 'Staging verify failed', userErrMsg = 'Could not prepare your camera. Check USB-C and try again.') {
+    if ((baseAddr & (BLOCK_BYTES - 1)) !== 0 || (data.length & 1) !== 0) {
+      throw makeErr('Unaligned staging buffer', userErrMsg);
+    }
+    const alignedLen = (data.length + BLOCK_BYTES - 1) & ~(BLOCK_BYTES - 1);
+    const cur = await readRange(baseAddr, alignedLen, f => onProg && onProg(f * 8));
+    const diffs = [];
+    for (let off = 0; off < data.length; off += 2) {
+      if (cur[off] !== data[off] || cur[off + 1] !== data[off + 1]) diffs.push(off);
+    }
+    const totalDiffs = diffs.length;
+    if (onProg) onProg(totalDiffs === 0 ? 88 : 8);
+    for (let idx = 0; idx < totalDiffs; idx++) {
+      const off = diffs[idx];
+      const v = data[off] | (data[off + 1] << 8);
+      await writeHalf((baseAddr + off) >>> 0, v);
+      if (onProg && (((idx & 31) === 0) || idx + 1 === totalDiffs)) {
+        onProg(8 + ((idx + 1) / totalDiffs) * 80);
+      }
+    }
+    const rb = await readRange(baseAddr, alignedLen, f => onProg && onProg(88 + f * 12));
+    for (let i = 0; i < data.length; i++) {
+      if (rb[i] !== data[i]) {
+        throw makeErr(errPrefix + ' at +' + hex4(i), userErrMsg);
+      }
+    }
+    return { totalHws: data.length >>> 1, writtenHws: totalDiffs };
   }
 
   async function verifySignatures() {
@@ -2485,9 +2581,10 @@ SOFTWARE.
     flashDirty = true;
     ramSession = null;
     log('BLOCKED: plugins active in RAM (' + pluginState.reasons.join(', ') + ')');
+    $('logBar').classList.remove('hidden');
     showRecovery(
       'Remove plugin SD card first',
-      'SD plugins are currently running on your camera, so it cannot be changed or uninstalled safely right now. Turn the camera off, take out the SD card with plugins, remove the battery for 5 seconds, then turn the camera back on in Service Mode without that card and click Recheck camera.',
+      'SD plugins are currently running on your camera, so it cannot be changed or uninstalled safely right now. Turn the camera off, unplug USB-C, take out any SD cards from both slots, and remove the battery for 5 seconds. Then turn the camera back on in Service Mode with no plugin card inside, plug USB-C back in, and click Recheck camera.',
       'Remove SD card'
     );
   }
@@ -2875,6 +2972,7 @@ SOFTWARE.
     setHint('readyRamNote', '');
     setHint('ramArmedNote', '');
     setHint('commitHint', '');
+    if (unlock) setProg('readyRamProgWrap', 'readyRamProgBar', 2);
     switchToPersistentAfterRestore = (!unlock && !!switchToPersistent);
     let mutated = false;
     try {
@@ -2918,11 +3016,13 @@ SOFTWARE.
           }
           pre16.push([a, cur, p]);
         }
-        const snapScratch = new Uint8Array(RAM_SCRATCH_RESTORE_LEN);
-        for (let off = 0; off < RAM_SCRATCH_RESTORE_LEN; off += 2) {
-          const hv = await readHalf(L.COPY_DST_UNCACHED + off);
-          snapScratch[off] = hv & 0xFF;
-          snapScratch[off + 1] = (hv >>> 8) & 0xFF;
+        const snapBase = (L.COPY_DST_UNCACHED & ~(BLOCK_BYTES - 1)) >>> 0;
+        const snapLead = (L.COPY_DST_UNCACHED >>> 0) - snapBase;
+        const snapAligned = (snapLead + RAM_SCRATCH_RESTORE_LEN + BLOCK_BYTES - 1) & ~(BLOCK_BYTES - 1);
+        const snapRaw = await readRange(snapBase, snapAligned);
+        const snapScratch = snapRaw.slice(snapLead, snapLead + RAM_SCRATCH_RESTORE_LEN);
+        if (snapScratch.length !== RAM_SCRATCH_RESTORE_LEN) {
+          throw makeErr('Scratch snapshot length mismatch: ' + snapScratch.length, 'Could not read camera memory over USB-C.');
         }
         const cb = copyBlob;
         cmdBuf = buildRamCommandBuffer(
@@ -2958,14 +3058,13 @@ SOFTWARE.
       mutated = true;
       if (unlock) setProg('readyRamProgWrap', 'readyRamProgBar', 10);
 
-      for (let off = 0; off < cmdBuf.length; off += 2) {
-        const v = cmdBuf[off] | (cmdBuf[off + 1] << 8);
-        await writeHalf(SRC_RAM + off, v);
-        if ((await readHalf(SRC_RAM + off)) !== v) {
-          throw makeErr('RAM command staging verify failed at +' + hex4(off), 'Could not prepare your camera. Check USB-C and try again.');
-        }
-        if (unlock && (off & 127) === 0) setProg('readyRamProgWrap', 'readyRamProgBar', 10 + (off / cmdBuf.length) * 65);
-      }
+      const stageStats = await stageBufferVerified(
+        SRC_RAM,
+        cmdBuf,
+        unlock ? (p => setProg('readyRamProgWrap', 'readyRamProgBar', 10 + p * 0.75)) : null,
+        'RAM command staging verify failed'
+      );
+      log(`RAM command staged (${stageStats.writtenHws}/${stageStats.totalHws} hw written, 0x5C verified)`);
       await writeU32(STATUS_ADDR + 0, 0x00000000);
       await writeU32(STATUS_ADDR + 4, 0xFFFFFFFF);
       await writeU32(STATUS_ADDR + 8, 0x00000000);
@@ -3029,10 +3128,15 @@ SOFTWARE.
             'The connection was interrupted while preparing Temporary mode. Take the battery out for 5 seconds to return to normal.',
             'Pull battery'
           );
+          if (e && e.isUsbTimeout) setHint('recoveryHint', friendlyError(e), true);
         }
       } else {
         commitPhase = 'idle';
-        setHint(unlock ? 'readyRamNote' : 'ramArmedNote', friendlyError(e), true);
+        if ((e && e.isUsbTimeout) || !(dev && dev.opened)) {
+          showRecovery('Camera stopped responding', friendlyError(e), 'Reconnect');
+        } else {
+          setHint(unlock ? 'readyRamNote' : 'ramArmedNote', friendlyError(e), true);
+        }
       }
     } finally {
       busy = false; syncUI();
@@ -3130,6 +3234,7 @@ SOFTWARE.
     setHint('readyPermNote', '');
     setHint('armedNote', '');
     setHint('commitHint', '');
+    setProg(progW, progB, 2);
     let mutated = false;
     try {
       await verifySignatures();
@@ -3144,19 +3249,38 @@ SOFTWARE.
       const recFlags0 = await readHalf(REC_FLAGS_ADDR);
       if (recFlags0 & 0x0006) throw makeErr('Recording active before flash stage', 'Stop recording on your camera first.');
 
+      // Build and validate the full 16 KiB image BEFORE mutating DIRTY_MARKER or camera RAM
+      const preHook = [], preHookBytes = new Uint8Array(8);
+      for (let k = 0; k < 4; k++) {
+        const h = await readHalf(0x866930E8 + k * 2);
+        preHook.push(h); preHookBytes[k*2] = h & 0xFF; preHookBytes[k*2+1] = (h >>> 8) & 0xFF;
+      }
+      const TRAMP_PRE = [0xF8DF,0xF000,0x7029,0x076E];
+      const preIsStock = (sha256Hex(preHookBytes) === STOCK_HOOK_SHA256);
+      if (!preIsStock && !preHook.every((v, i) => v === TRAMP_PRE[i])) {
+        throw makeErr('Unexpected camera hook state', 'Your camera is in an unexpected state. Take the battery out for 5 seconds and reconnect.');
+      }
+      const expectedHookBytes = preIsStock ? preHookBytes : new Uint8Array([0x00,0x20,0x21,0xF0,0xF6,0xFB,0x88,0xB1]);
+      const img = (typeof imgOrBuilder === 'function') ? imgOrBuilder(expectedHookBytes) : imgOrBuilder;
+      if (!(img instanceof Uint8Array) || img.length !== V24_HYBRID_SIZE) {
+        throw makeErr('Invalid image buffer size', 'Could not prepare your camera for saving.');
+      }
+
       mutated = true;
       await writeU32(DIRTY_MARKER_ADDR, DIRTY_MARKER_VAL);
       if ((await readU32(DIRTY_MARKER_ADDR)) !== DIRTY_MARKER_VAL) throw makeErr('Safety marker write failed', 'Could not prepare your camera for saving.');
 
       const hookBytes = await prepareHookRegion();
-      const img = (typeof imgOrBuilder === 'function') ? imgOrBuilder(hookBytes) : imgOrBuilder;
+      if (sha256Hex(hookBytes) !== STOCK_HOOK_SHA256) throw makeErr('Hook prep hash mismatch', 'Could not prepare your camera for saving.');
 
-      for (let off = 0; off < V24_HYBRID_SIZE; off += 2) {
-        const v = img[off] | (img[off + 1] << 8);
-        await writeHalf(SRC_RAM + off, v);
-        if ((await readHalf(SRC_RAM + off)) !== v) throw makeErr('Staging verify failed at +' + hex4(off), 'Could not prepare your camera for saving.');
-        if ((off & 255) === 0) setProg(progW, progB, (off / V24_HYBRID_SIZE) * 90);
-      }
+      const stageStats = await stageBufferVerified(
+        SRC_RAM,
+        img,
+        p => setProg(progW, progB, 2 + p * 0.88),
+        'Staging verify failed',
+        'Could not prepare your camera for saving. Check USB-C and try again.'
+      );
+      log(`Always On image staged (${stageStats.writtenHws}/${stageStats.totalHws} hw written, 0x5C verified)`);
       for (let k = 0; k < 8; k++) await writeU32(RB_RAM + k * 4, 0x00000000);
       await writeU32(STATUS_ADDR + 0, 0x00000000);
       await writeU32(STATUS_ADDR + 4, 0xFFFFFFFF);
@@ -3194,9 +3318,14 @@ SOFTWARE.
           'Keep the battery in until the camera finishes what it was doing, then click below to check its status.',
           'Check camera'
         );
+        if (e && e.isUsbTimeout) setHint('recoveryHint', friendlyError(e), true);
       } else {
         commitPhase = 'idle';
-        setHint(action === 'install' ? 'readyPermNote' : 'armedNote', friendlyError(e), true);
+        if ((e && e.isUsbTimeout) || !(dev && dev.opened)) {
+          showRecovery('Camera stopped responding', friendlyError(e), 'Reconnect');
+        } else {
+          setHint(action === 'install' ? 'readyPermNote' : 'armedNote', friendlyError(e), true);
+        }
       }
     } finally {
       busy = false; syncUI();
@@ -3286,11 +3415,21 @@ SOFTWARE.
       if (isRamAction(pendingAction)) await runRamVerifyCore();
       else await runVerifyCore();
     } catch (e) {
-      if (commitPhase === 'verifying') commitPhase = (dev && dev.opened) ? 'armed' : 'unknown';
+      const lostUsb = (e && e.isUsbTimeout) || !(dev && dev.opened);
+      if (commitPhase === 'verifying') commitPhase = lostUsb ? 'unknown' : 'armed';
       log('ERROR: ' + e.message);
       $('logBar').classList.remove('hidden');
-      setHint('commitHint', friendlyError(e), true);
       setProg('commitProgWrap', 'commitProgBar', null);
+      if (commitPhase === 'unknown' || lostUsb) {
+        commitPhase = 'unknown';
+        showRecovery(
+          isRamAction(pendingAction) ? 'Pull battery to reset' : 'Check your camera',
+          friendlyError(e),
+          'Reconnect'
+        );
+      } else {
+        setHint('commitHint', friendlyError(e), true);
+      }
     } finally {
       busy = false; syncUI();
     }
@@ -3363,8 +3502,14 @@ SOFTWARE.
     setHint('recoveryHint', '');
     const helpLink = $('linkConnectHelp');
     if (helpLink) helpLink.classList.remove('highlight');
+    let openedDev = null;
     try {
       const d = await navigator.usb.requestDevice({ filters: [{ vendorId: VID, productId: PID }] });
+      if (dev && dev !== d) await closeUsbQuietly(dev);
+      if (d.opened && typeof d.close === 'function') {
+        try { await d.close(); } catch (_) {}
+      }
+      openedDev = d;
       dev = d; epOut = 0; epIn = 0;
       if (!dev.opened) await dev.open();
       if (!dev.configuration) await dev.selectConfiguration(1);
@@ -3377,6 +3522,7 @@ SOFTWARE.
       commitPhase = 'idle'; pendingImg = null; pendingAction = ''; pendingRamMeta = null; pendingForceSwitch = false;
       await inspectAndRoute(ro);
     } catch (e) {
+      if (openedDev && (!epOut || !epIn)) await closeUsbQuietly(openedDev);
       log('ERROR: ' + e.message);
       $('logBar').classList.remove('hidden');
       const rawMsg = (e && e.message) ? String(e.message) : '';
@@ -3472,6 +3618,11 @@ SOFTWARE.
       }
     } catch (e) {
       log('qid pre-check failed: ' + e.message);
+      $('logBar').classList.remove('hidden');
+      if ((e && e.isUsbTimeout) || !(dev && dev.opened)) {
+        showRecovery('Camera stopped responding', friendlyError(e), 'Reconnect');
+        return true;
+      }
       setHint(
         hintId,
         'Could not check your camera’s active video mode over USB-C. Try clicking Remove again — or click Remove anyway if you are sure a factory mode is selected.',
