@@ -1723,7 +1723,7 @@ body .supportS5 a:hover,#customize .supportS5 a:not(.cta):hover{background:#ce26
 <div id="customize" class="page stage-card" hidden>
  <section id="pluginIntro">
   <div class="pluginHero">
-   <div><small>FREE PLUGIN PACK</small><h1>Four new tricks.<br>One SD card.</h1>
+   <div><small>FREE PLUGIN PACK</small><h1>Four new tricks. <br>One SD card.</h1>
     <p>Get Gyroflow, False Colour, Synchro Scan and ARIA Log.</p>
     <a class="cta primary" href="downloads/S5-Plugin-Pack.zip" download>Download free pack ↓</a><p><span class="packLinks"><a href="downloads/index.html">Installation guide →</a> <a href="https://github.com/rileydeacon/s5-unlocker">View source ↗</a></span></p>
    </div>
@@ -5237,8 +5237,9 @@ if (typeof module !== 'undefined') module.exports = WebUsbTransport;
     for(const a of document.querySelectorAll('nav a, #helpLink')){
       if(a.hash==='#'+key)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
     }
+    const cleanTitle=el=>{const t=document.createElement('div');t.innerHTML=el.innerHTML.replace(/<br\s*\/?>/gi,' ');return t.textContent.replace(/\s+/g,' ').trim();};
     if(welcome){
-      document.title=consent?'Before you start · S5 Unlocker':'S5 Unlocker 3.0';
+      document.title=consent?'Before you start - S5 Unlocker':'S5 Unlocker 3.0';
       $(consent?'consentTitle':'welcomeTitle').focus({preventScroll:true});
       window.scrollTo(0,0);
       return;
@@ -5248,13 +5249,13 @@ if (typeof module !== 'undefined') module.exports = WebUsbTransport;
       if(summary)topic.open=true;
       const heading=summary || topic;
       if(!summary)heading.tabIndex=-1;
-      document.title=heading.textContent+' · S5 Unlocker';
+      document.title=cleanTitle(heading)+' - S5 Unlocker';
       heading.focus({preventScroll:true});
       heading.scrollIntoView({block:'start'});
       return;
     }
     const title=key==='unlock'&&!waiting?$(view).querySelector(':scope > .headline,div:not(.hidden) > .headline'):waiting?$('viewWaiting').querySelector('h2'):$(pages[key]).querySelector('h1,div:not(.hidden) > .headline');
-    if(title){title.tabIndex=-1;title.focus({preventScroll:true});document.title=title.textContent+' · S5 Unlocker';}
+    if(title){title.tabIndex=-1;title.focus({preventScroll:true});document.title=(key==='customize'?'SD Card Plugins':cleanTitle(title))+' - S5 Unlocker';}
     window.scrollTo(0,0);
   }
   addEventListener('hashchange',route);
