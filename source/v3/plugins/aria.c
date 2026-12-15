@@ -1,0 +1,55 @@
+/* ARIA Log. Fixed V-Log slot, no SD settings or custom styles. */
+#include "s5p_abi.h"
+#include <stdint.h>
+
+/* Preset 1: ARRI LogC3 EI 800 re-fit (optimized tone knots + flat 12-band sat-vs-luma + fitted chroma) */
+static const uint32_t k_curve_arri_logc3[30] = {
+    0x777789ABu, 0x88887777u, 0xAAAA9999u, 0xCCCCBBBBu, 0xCCCCCCCCu, 0xEDDDDDDCu,
+    0x00000000u, 0x00000000u, 0x00BE00BEu, 0x00D1013Fu, 0x006A0089u, 0x00490055u,
+    0x005A0074u, 0x0041004Cu, 0x0054006Bu, 0x003E0047u, 0x00520067u, 0x003D0045u,
+    0x00510064u, 0x003C0044u, 0x004F0064u, 0x003A0045u, 0x002F0034u, 0x0026002Au,
+    0x00210023u, 0x001D001Eu, 0x0031001Bu, 0x0028002Cu, 0x00210025u, 0x00390020u,
+};
+
+static void aria_settings(s5p_cinelook_t *cfg)
+{
+    const uint32_t *src = k_curve_arri_logc3;
+    cfg->enable         = 1u;
+    cfg->target_style   = 10u;
+    cfg->apply_curve    = 1u;
+    cfg->apply_chroma   = 1u;
+    cfg->mon_lut        = 0u;
+    cfg->apply_sat_luma = 1u;
+    cfg->slot_idx       = 0u;
+    cfg->nr_off         = 0u;
+
+        cfg->chroma_mat[0] =  -9; cfg->chroma_mat[1] = 25;
+        cfg->chroma_mat[2] =   1; cfg->chroma_mat[3] =  7;
+        cfg->chroma_sat[0] =  58; cfg->chroma_sat[1] = 56;
+        cfg->chroma_sat[2] = 132; cfg->chroma_sat[3] = 139;
+        cfg->sat_vs_luma[0] = 0xCCCCCCCCu;
+        cfg->sat_vs_luma[1] = 0xCCCCCCCCu;
+    for (uint32_t i = 0u; i < 30u; ++i) {
+        cfg->curve_words[i] = src[i];
+    }
+    cfg->apply_16axis = 0u;
+    cfg->apply_luma16 = 0u;
+    cfg->pad_16axis[0] = 0u;
+    cfg->pad_16axis[1] = 0u;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        cfg->sat16[i] = 64u;
+        cfg->hue16[i] = 0;
+        cfg->luma16_lo[i] = 0;
+        cfg->luma16_hi[i] = 0;
+    }
+}
+
+int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *hooks)
+{
+    if (!api || !hooks || api->abi_ver != S5P_ABI_VER ||
+        api->api_minor < S5P_API_MINOR_V13 || !api->set_cinelook)
+        return S5P_ERR_BAD_ABI;
+    static s5p_cinelook_t settings;
+    aria_settings(&settings);
+    return api->set_cinelook(&settings) ? S5P_ERR_INIT_FAIL : S5P_OK;
+}
