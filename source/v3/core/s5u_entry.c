@@ -57,6 +57,7 @@ struct s5u_rt_state {
     uint8_t  va_last_ui_lcd;  /* 0xFF=uninit, else last FW29_UI_VA_LCD_ADDR (0/1) */
     uint8_t  va_pad;
     uint32_t synchro_target_dhz; /* 0 = off, else 0.1 Hz (e.g. 603 = 60.3 Hz) */
+    char     last_clip_path[64]; /* prevents clobbering prior clip .gcsv if new .MOV lags */
 };
 
 struct s5u_host_bundle {
@@ -503,8 +504,8 @@ typedef int32_t (*fn_dly_tsk_t)(uint32_t ms);
 #define FW29_FS_CLOSE       ((fn_fs_close_t)(uintptr_t)0x067DA161u)
 #define FW29_FS_FIND_FIRST  ((fn_fs_find_first_t)(uintptr_t)0x065D3C73u)
 #define FW29_FS_FIND_CLOSE  ((fn_fs_find_close_t)(uintptr_t)0x065D3D63u)
-#define FW29_FS_MODE_TRUNC  0x0200u
-#define FW29_FS_MODE_CREATE 0x0800u
+#define FW29_FS_MODE_CREATE_NEW 0x0402u /* write + exclusive creation */
+#define FW29_FS_EXISTS 0xA406u
 /* Real-HW verified Panasonic 1.75 GiB unified Bank-0 DRAM allocator (FW 2.9). */
 #define FW29_DRAM_INIT_FLAG 0x08AB0F98u
 #define FW29_DRAM_BANK0_LO  0x0FC00000u
@@ -626,6 +627,9 @@ static S5U_CODE void s5u_dcache_clean_range(uint32_t addr, uint32_t bytes)
  * falling back transparently to the 84 KiB free arena tail if unavailable. */
 static S5U_CODE void cam_sidecar_alloc_buf(struct s5u_mutable_region *mem, struct s5u_rt_state *rt)
 {
+    if (rt->dram_handle != 0u) {
+        (void)FW29_DRAM_FREE(rt->dram_handle);
+    }
     rt->dram_handle = 0u;
     rt->sidecar_buf = 0u;
     rt->sidecar_cap = 0u;
@@ -712,6 +716,53 @@ static S5U_CODE void cam_copy_str(char *dst, uint32_t cap, const char *src)
     dst[n] = '\0';
 }
 
+/* Match only camera-style 8.3 video stems ending in a DCF counter. */
+static S5U_CODE uint32_t cam_counter(const char *name)
+{
+    uint32_t n = 0u;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!name[i]) return 0;
+        if (i < 4) continue;
+        if (name[i] < '0' || name[i] > '9') return 0;
+        n = n * 10u + (uint32_t)(name[i] - '0');
+    }
+    return name[8] == '.' && s5u_is_video_filename(name) ? n : 0;
+}
+
+/* Same read-only open as config loading. Unknown errors are never free names. */
+static S5U_CODE int cam_exists(const char *path)
+{
+    uint32_t mount = 0, fd = 0;
+    const char *rel = NULL;
+    if (FW29_PARSE_PATH(path, &mount, &rel, NULL) || !mount) return -1;
+    uint32_t rc = FW29_SD_OPEN(mount, &fd, rel, 0u, 2u, 0u);
+    if (rc) return (rc == 0xA406u || rc == 0xA405u) ? 0 : -1;
+    (void)FW29_SD_CLOSE(fd, 0u);
+    return 1;
+}
+
+/* Check the contiguous tail even if FIND gave us only part of the folder.
+ * Stop on a gap. Never return an intermediate name on error or budget exhaustion. */
+static S5U_CODE int cam_follow_tail(char *full, unsigned stem)
+{
+    for (unsigned probe = 0; probe < 64; ++probe) {
+        char *digits = full + stem + 4;
+        int k = 3;
+        while (k >= 0 && digits[k] == '9') --k;
+        if (k < 0) return 1;
+        ++digits[k];
+        for (int j = k+1; j < 4; ++j) digits[j] = '0';
+        int exists = cam_exists(full);
+        if (exists < 0) return 0;
+        if (!exists) {
+            --digits[k];
+            for (int j = k+1; j < 4; ++j) digits[j] = '9';
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static S5U_CODE int cam_dcim_find_cb(const uint8_t *raw128, const uintptr_t *info)
 {
     if (raw128 == NULL || info == NULL || info[1] == 0u)
@@ -746,15 +797,17 @@ static S5U_CODE int cam_dcim_find_cb(const uint8_t *raw128, const uintptr_t *inf
             }
         }
     } else {
-        if ((attr & 0x10u) == 0u && s5u_is_video_filename(name)) {
+        uint32_t number = cam_counter(name);
+        if ((attr & 0x10u) == 0u && number) {
             uint32_t hi = ((uint32_t)cam_rd16(raw128 + 0x5Cu) << 16) |
                           ((uint32_t)(cam_rd16(raw128 + 0x5Eu) & 0xFFu) << 8) |
                           ((uint32_t)(cam_rd16(raw128 + 0x60u) & 0xFFu));
             uint32_t lo = ((uint32_t)(cam_rd16(raw128 + 0x62u) & 0xFFu) << 16) |
                           ((uint32_t)(cam_rd16(raw128 + 0x64u) & 0xFFu) << 8) |
                           ((uint32_t)(cam_rd16(raw128 + 0x66u) & 0xFFu));
-            if (!sc->found_clip ||
-                s5u_cmp_clip_candidate(hi, lo, name, sc->best_hi, sc->best_lo, sc->best_clip) > 0) {
+            uint32_t best = cam_counter(sc->best_clip);
+            if (number > best || (number == best &&
+                s5u_cmp_clip_candidate(hi, lo, name, sc->best_hi, sc->best_lo, sc->best_clip) > 0)) {
                 sc->best_hi = hi;
                 sc->best_lo = lo;
                 sc->found_clip = 1u;
@@ -857,9 +910,11 @@ static S5U_CODE int cam_find_latest_clip_sidecar(
     for (uint32_t i = 0u; mid[i] != '\0' && p + 1u < sizeof(full); ++i) full[p++] = mid[i];
     for (uint32_t i = 0u; win_dir[i] != '\0' && p + 1u < sizeof(full); ++i) full[p++] = win_dir[i];
     if (p + 1u < sizeof(full)) full[p++] = '\\';
+    unsigned stem = p;
     for (uint32_t i = 0u; win_clip[i] != '\0' && p + 1u < sizeof(full); ++i) full[p++] = win_clip[i];
     full[p] = '\0';
 
+    if (!cam_follow_tail(full, stem)) return 0;
     return (s5u_build_sidecar_path(out_path, out_cap, full, "gcsv", win_drv, 1u) > 0u) ? 1 : 0;
 }
 
@@ -916,6 +971,23 @@ static S5U_CODE int cam_api_sidecar_write(int handle, const void *buf, uint32_t 
     return 0;
 }
 
+/* FW 2.9 native write mode 1, disposition 0. Never reopen an existing log. */
+static S5U_CODE uint32_t cam_create_new(const char *path, uint32_t *fd)
+{
+    uint32_t drv = 0u;
+    const char *rel = NULL;
+    uint16_t flag = 0u;
+    uint32_t rc = FW29_FS_PARSE_PATH(path, &drv, &rel, &flag);
+    if (rc) return rc;
+    for (unsigned i = 0; i < 4; ++i) {
+        *fd = 0u;
+        rc = FW29_FS_OPEN(drv, fd, rel, FW29_FS_MODE_CREATE_NEW);
+        if (!rc || rc == FW29_FS_EXISTS) break;
+        if (i < 3) (void)FW29_DLY_TSK(250u);
+    }
+    return rc;
+}
+
 static S5U_CODE void cam_api_sidecar_close(int handle)
 {
     if (handle != 1)
@@ -949,34 +1021,54 @@ static S5U_CODE void cam_api_sidecar_close(int handle)
     }
     (void)FW29_DLY_TSK(500u);
 
+    char fallback_path[64];
+    cam_copy_str(fallback_path, (uint32_t)sizeof(fallback_path), mem->cfg_scratch.path);
+
     uint8_t matched_clip = 0u;
     if (rt->auto_match) {
         uint8_t drv = (mem->mailbox.v3.active_drive == (uint32_t)'A') ? (uint8_t)'A' : (uint8_t)'B';
-        if (cam_find_latest_clip_sidecar(mem, drv, mem->cfg_scratch.path,
-                                         (uint32_t)sizeof(mem->cfg_scratch.path))) {
-            matched_clip = 1u;
+        for (uint32_t scan = 0u; scan < 7u; ++scan) {
+            char cand[64];
+            cand[0] = '\0';
+            if (cam_find_latest_clip_sidecar(mem, drv, cand, (uint32_t)sizeof(cand))) {
+                int same = 1;
+                for (uint32_t k = 0u; k < sizeof(cand); ++k) {
+                    if (cand[k] != rt->last_clip_path[k]) { same = 0; break; }
+                    if (cand[k] == '\0') break;
+                }
+                if (!same) {
+                    cam_copy_str(mem->cfg_scratch.path, (uint32_t)sizeof(mem->cfg_scratch.path), cand);
+                    matched_clip = 1u;
+                    break;
+                }
+            }
+            if (scan < 6u) (void)FW29_DLY_TSK(500u);
         }
-    }
-
-    uint32_t fs_drv = 0u;
-    const char *rel = NULL;
-    uint16_t flag = 0u;
-    uint32_t prc = FW29_FS_PARSE_PATH(mem->cfg_scratch.path, &fs_drv, &rel, &flag);
-    if (prc != 0u) {
-        cam_sidecar_free_buf(rt);
-        mem_nc->mailbox.v3.last_error = (int32_t)(0xE1000000u | (prc & 0x00FFFFFFu));
-        return;
+        if (!matched_clip) {
+            cam_copy_str(mem->cfg_scratch.path, (uint32_t)sizeof(mem->cfg_scratch.path), fallback_path);
+        }
     }
 
     uint32_t fd = 0u;
-    uint32_t orc = FW29_FS_OPEN(fs_drv, &fd, rel, FW29_FS_MODE_CREATE);
-    if (orc != 0u) {
-        orc = FW29_FS_OPEN(fs_drv, &fd, rel, FW29_FS_MODE_TRUNC);
-        if (orc != 0u) {
-            cam_sidecar_free_buf(rt);
-            mem_nc->mailbox.v3.last_error = (int32_t)(0xE2000000u | (orc & 0x00FFFFFFu));
-            return;
+    uint32_t orc = cam_create_new(mem->cfg_scratch.path, &fd);
+    if (orc && matched_clip) {
+        matched_clip = 0u;
+        cam_copy_str(mem->cfg_scratch.path, sizeof(mem->cfg_scratch.path), fallback_path);
+        orc = cam_create_new(mem->cfg_scratch.path, &fd);
+    }
+    if (rt->auto_match && !matched_clip) {
+        uint16_t seq = rt->sidecar_seq;
+        for (unsigned j = 0; orc == FW29_FS_EXISTS && j < 64; ++j) {
+            if (++seq > 9999u) seq = 1u;
+            s5u_build_sidecar_path(mem->cfg_scratch.path, sizeof(mem->cfg_scratch.path),
+                                   NULL, "gcsv", (uint8_t)fallback_path[0], seq);
+            orc = cam_create_new(mem->cfg_scratch.path, &fd);
         }
+    }
+    if (orc != 0u) {
+        cam_sidecar_free_buf(rt);
+        mem_nc->mailbox.v3.last_error = (int32_t)(0xE2000000u | (orc & 0x00FFFFFFu));
+        return;
     }
     (void)FW29_FS_SEEK(fd, 0u, 1u);
 
@@ -989,6 +1081,11 @@ static S5U_CODE void cam_api_sidecar_close(int handle)
         s5u_dcache_clean_range((uint32_t)(uintptr_t)(ram + off), chunk);
         uint32_t stat[2] = { 0u, 0u };
         uint32_t wrc = FW29_FS_WRITE(fd, ram + off, 0u, chunk, 0u, stat);
+        if (wrc != 0u && stat[1] == 0u) {
+            (void)FW29_DLY_TSK(100u);
+            stat[0] = 0u; stat[1] = 0u;
+            wrc = FW29_FS_WRITE(fd, ram + off, 0u, chunk, 0u, stat);
+        }
         if (wrc != 0u || stat[1] != chunk) {
             (void)FW29_FS_CLOSE(fd, 0u);
             cam_sidecar_free_buf(rt);
@@ -1000,6 +1097,9 @@ static S5U_CODE void cam_api_sidecar_close(int handle)
         off += chunk;
     }
     (void)FW29_FS_CLOSE(fd, 0u);
+    if (matched_clip) {
+        cam_copy_str(rt->last_clip_path, (uint32_t)sizeof(rt->last_clip_path), mem->cfg_scratch.path);
+    }
     cam_sidecar_free_buf(rt);
 
     /* Status tag: 0xC1=arena+fallback, 0xC2=DRAM+fallback, 0xC3=arena+DCIM, 0xC4=DRAM+DCIM. */
@@ -1942,6 +2042,12 @@ static S5U_CODE void s5u_worker_task(uint32_t arg)
         if (rec && (mem_nc->mailbox.v3.last_error == 0 ||
                     (((uint32_t)mem_nc->mailbox.v3.last_error & 0xF0000000u) == 0xA0000000u))) {
             mem_nc->mailbox.v3.last_error = (int32_t)0xB0000001u;
+        }
+        /* Snapshot once in standby, so the first delayed close after reboot
+         * cannot claim the previous shoot's last clip. No per-frame card I/O. */
+        if (!rec && rt->worker_ticks == 50u && !rt->sidecar_seq) {
+            (void)cam_find_latest_clip_sidecar(mem, (uint8_t)mem->mailbox.v3.active_drive,
+                                               rt->last_clip_path, sizeof(rt->last_clip_path));
         }
         s5u_worker_step(mem, rec);
 #ifdef S5U_STAGE2

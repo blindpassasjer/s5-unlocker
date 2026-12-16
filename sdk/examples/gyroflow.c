@@ -1,8 +1,8 @@
-/* GYROFLOW.S5P — Zero-Menu Gyroflow .gcsv Sidecar Logger (S5 Plugins API v1)
+/* GYROFLOW.S5P — Zero-Menu Gyroflow .gcsv Sidecar Logger (S5 Unlocker v3.0)
  *
  * Drains the S5's 500.0 Hz IMU ring buffer (gyro + accel + 2,000 us monotonic
  * timebase) alongside each recorded clip as "<clip_stem>.gcsv" (or sequential
- * fallback if clip_path is NULL) using the host's sidecar writer.
+ * fallback if clip_path is NULL) using the host's CFS sidecar writer.
  * Zero on-camera menu, zero raw firmware addresses, zero libc/libgcc.
  *
  * Calibrated FW 2.9 scales (host aligns gyro + accel into right-handed ENU XYZ):
@@ -10,9 +10,9 @@
  *   gscale = 0.000571909489  (rad/s per LSB; raw udeg/s >> 15 = 0.032768 deg/s)
  *   ascale = 0.000061035156  (g per LSB; 1 / 16384, +/-2g 16-bit)
  *
- * Optional Slot 2 config: B:\S5PLUG\GYROFLOW.TXT
+ * Optional config (B then A): B:\S5PLUG\GYROFLOW.TXT
  *   enabled=1        (1 = active, 0 = paused without deleting file)
- *   orient_idx=0     (0=XYZ, 1=XZY, 2=YXZ, 3=YZX, 4=ZXY, 5=ZYX)
+ *   orient_idx=6     (0=XYZ, 1=XZY, 2=YXZ, 3=YZX, 4=ZXY, 5=ZYX, 6=Zxy, 7=zXY)
  */
 #include "s5p_abi.h"
 
@@ -26,10 +26,11 @@ typedef struct {
     uint8_t               pad[3];
 } gyroflow_state_t;
 
+enum { DEFAULT_ORIENTATION = 6 }; /* Zxy; index 0 preserves XYZ */
 static gyroflow_state_t g_st;
 
-static const char *const k_orient[6] = {
-    "XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"
+static const char *const k_orient[8] = {
+    "XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX", "Zxy", "zXY"
 };
 
 static uint32_t append_str(char *buf, uint32_t pos, uint32_t cap, const char *s) {
@@ -101,8 +102,8 @@ static void gyroflow_on_rec_start(const s5p_clip_info_t *info) {
     g_st.t0_us = 0u;
 
     int32_t oi = g_st.orient_idx;
-    if (oi < 0 || oi >= 6) {
-        oi = 0;
+    if (oi < 0 || oi >= 8) {
+        oi = DEFAULT_ORIENTATION;
     }
 
     char hdr[208];
@@ -129,7 +130,7 @@ static void gyroflow_on_rec_frame(uint32_t frame_idx) {
     }
 
     /* Drain up to 64 unread 500 Hz IMU samples per video frame, coalescing into
-     * 256-byte chunks so the host sees 1-3 writes per frame instead of 1 per sample. */
+     * 256-byte chunks so CFS sees 1-3 writes per frame instead of 1 per sample. */
     char batch[256];
     uint32_t bpos = 0u;
 
@@ -183,7 +184,7 @@ int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
     }
     g_st.api = api;
     g_st.enabled = 1;
-    g_st.orient_idx = 0;
+    g_st.orient_idx = DEFAULT_ORIENTATION;
     g_st.handle = -1;
     g_st.has_t0 = 0u;
     g_st.t0_us = 0u;
@@ -193,7 +194,7 @@ int s5p_plugin_init(const s5p_host_api_t *api, s5p_hooks_t *out_hooks) {
         if (api->cfg_read_int("GYROFLOW.TXT", "enabled", &v) == 0) {
             g_st.enabled = (v != 0) ? 1 : 0;
         }
-        if (api->cfg_read_int("GYROFLOW.TXT", "orient_idx", &v) == 0 && v >= 0 && v < 6) {
+        if (api->cfg_read_int("GYROFLOW.TXT", "orient_idx", &v) == 0 && v >= 0 && v < 8) {
             g_st.orient_idx = v;
         }
     }
