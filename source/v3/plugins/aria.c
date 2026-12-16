@@ -2,6 +2,9 @@
 #include "s5p_abi.h"
 #include <stdint.h>
 
+/* Stage 2 passes through the firmware LUT, or reads LUT Select during False Colour cycling. */
+#define ARIA_FOLLOW_UI_LUT 0xFEu
+
 /* Preset 1: ARRI LogC3 EI 800 re-fit (optimized tone knots + flat 12-band sat-vs-luma + fitted chroma) */
 static const uint32_t k_curve_arri_logc3[30] = {
     0x777789ABu, 0x88887777u, 0xAAAA9999u, 0xCCCCBBBBu, 0xCCCCCCCCu, 0xEDDDDDDCu,
@@ -18,7 +21,7 @@ static void aria_settings(s5p_cinelook_t *cfg)
     cfg->target_style   = 10u;
     cfg->apply_curve    = 1u;
     cfg->apply_chroma   = 1u;
-    cfg->mon_lut        = 0u;
+    cfg->mon_lut        = ARIA_FOLLOW_UI_LUT;
     cfg->apply_sat_luma = 1u;
     cfg->slot_idx       = 0u;
     cfg->nr_off         = 0u;
